@@ -22,11 +22,11 @@ func asPointer(p uintptr) unsafe.Pointer {
 	return *(*unsafe.Pointer)(unsafe.Pointer(&p))
 }
 
-// Errno is a raw system error number.
-// It implements the error interface and provides helper methods
-// for common error patterns.
+// Errno is a system error number that implements error.
+// Return nil on success. An error holding Errno(0) is non-nil.
 type Errno uintptr
 
+// Error returns the system error description or a numeric fallback.
 func (e Errno) Error() string {
 	if e == 0 {
 		return "success"
@@ -40,8 +40,7 @@ func (e Errno) Error() string {
 	return "errno " + uitoa(uint(e))
 }
 
-// Is reports whether the error is equal to the target.
-// This enables errors.Is() compatibility.
+// Is reports whether target is an Errno with the same value.
 func (e Errno) Is(target error) bool {
 	t, ok := target.(Errno)
 	return ok && e == t

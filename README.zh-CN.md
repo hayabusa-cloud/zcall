@@ -3,155 +3,158 @@
 [![Go Reference](https://pkg.go.dev/badge/code.hybscloud.com/zcall.svg)](https://pkg.go.dev/code.hybscloud.com/zcall)
 [![Benchmarks](https://github.com/hayabusa-cloud/zcall/actions/workflows/benchmarks.yml/badge.svg)](https://github.com/hayabusa-cloud/zcall/actions/workflows/benchmarks.yml)
 [![Codecov](https://codecov.io/gh/hayabusa-cloud/zcall/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/zcall)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-面向 Linux、Darwin 和实验性 FreeBSD 的 Go 底层系统调用原语。
+面向 Linux、Darwin 和 FreeBSD 的 Go 原生系统调用接口。
 
-语言：[English](./README.md) | **简体中文** | [Español](./README.es.md) | [日本語](./README.ja.md) | [Français](./README.fr.md)
+[English](README.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
 
 ## 概述
 
-`zcall` 提供绕过 Go 运行时系统调用机制（`entersyscall`/`exitsyscall`）的底层系统调用入口点，面向需要直接控制系统调用边界的代码路径，例如 `io_uring` 提交。
+`zcall` 让 Go 程序直接进入内核，绕过运行时的 `entersyscall` 和 `exitsyscall` 钩子。阻塞调用可能延误其他 goroutine 的执行。在事件循环中，建议使用非阻塞描述符，由循环决定何时等待描述符就绪。
 
-### 属性
-
-- 通过各平台对应的汇编桩提供直接系统调用入口。
-- 保留接近内核的返回语义：封装函数返回原始结果值以及 `errno`。
-- 在内部定义系统调用号和常量，不依赖 `syscall` 或 `x/sys/unix`。
-- 通过构建标签选择平台专用实现。
-
-### 操作范围
-
-- 提供 4 参数与 6 参数系统调用的原始入口。
-- 为常见 I/O、套接字、内存和套接字选项操作提供封装函数。
-- 提供 Linux 专用辅助函数，用于网络链路查询、特殊文件描述符、零拷贝操作以及 `io_uring`。
+`Read` 和 `Write` 返回的 `(n, errno)` 都是 `uintptr` 类型。**先检查 `errno`。** 只有当它为零时，`n` 才表示传输的字节数。调用失败时应忽略 `n`，用它作为切片边界可能引发 panic。
 
 ## 安装
+
+请在[支持的平台](#平台)上使用 Go 1.27 或更高版本。
 
 ```bash
 go get code.hybscloud.com/zcall
 ```
 
-## 用法
+## 示例
+
+### 读取非阻塞管道
+
+在 Linux 上，如果[管道](https://man7.org/linux/man-pages/man7/pipe.7.html)为空且仍有写端打开，非阻塞读取会返回 `EAGAIN`。此时读端可以等待数据到达。本例由同一个 goroutine 写入 `"ping"`。
 
 ```go
-msg := []byte("Hello from zcall!\n")
-// 直接内核写入到标准输出
-_, _ = zcall.Write(1, msg)
+var fds [2]int32
+if errno := zcall.Pipe2(&fds, zcall.O_NONBLOCK|zcall.O_CLOEXEC); errno != 0 {
+	panic(zcall.Errno(errno))
+}
+r, w := uintptr(fds[0]), uintptr(fds[1])
+defer zcall.Close(r)
+
+var buf [8]byte
+read := func() {
+	n, errno := zcall.Read(r, buf[:])
+	switch zcall.Errno(errno) {
+	case zcall.EAGAIN:
+		fmt.Println("would block")
+	case 0:
+		fmt.Printf("%d %q\n", n, buf[:n])
+	default:
+		panic(zcall.Errno(errno))
+	}
+}
+
+read() // would block
+n, errno := zcall.Write(w, []byte("ping"))
+if errno != 0 {
+	panic(zcall.Errno(errno))
+}
+fmt.Println("wrote", n) // wrote 4
+if errno := zcall.Close(w); errno != 0 {
+	panic(zcall.Errno(errno))
+}
+read() // 4 "ping"
+read() // 0 ""
 ```
 
-## 使用示例
+关闭写端后，管道里还剩 4 个字节。下一次读取只填满了 8 字节缓冲区的一半。最后一次读取返回 `(0, 0)`，表示已到达文件末尾（EOF）。判断 EOF 时要使用非空缓冲区。如果传入空切片，`Read` 和 `Write` 会直接返回 `(0, 0)`，无需进入内核。
 
-### 直接检查 `errno`
+在 Linux 上运行 `go test -timeout=120s -run '^ExamplePipe2$' -v .` 即可验证[示例](example_linux_test.go)。
+
+### 处理短写
+
+`io.Writer` 必须向调用方报告短写。下面的 `Write(msg []byte) (int, error)` 方法体只尝试向标准输出写入一次。
 
 ```go
-msg := []byte("hello\n")
 n, errno := zcall.Write(1, msg)
 if errno != 0 {
-	return zcall.Errno(errno)
+	return 0, zcall.Errno(errno)
 }
+if int(n) < len(msg) {
+	return int(n), io.ErrShortWrite
+}
+return int(n), nil
 ```
 
-### 创建非阻塞 socket
+完整写入 `[]byte("hello\n")` 时返回 `(6, nil)`。如果只写入了两个字节，下次应[从剩余部分继续](agents/transfer.md)，即传入 `msg[2:]`。成功时要返回 `nil`，因为持有 `zcall.Errno(0)` 的 `error` 接口值并不为 `nil`。
+
+### 创建非阻塞套接字
+
+在 Linux 和 FreeBSD 上，可以在创建套接字时同时设置非阻塞模式和执行新程序时自动关闭的标志。
 
 ```go
 fd, errno := zcall.Socket(zcall.AF_INET, zcall.SOCK_STREAM|zcall.SOCK_NONBLOCK|zcall.SOCK_CLOEXEC, 0)
 if errno != 0 {
-	return zcall.Errno(errno)
+	panic(zcall.Errno(errno))
 }
 defer zcall.Close(fd)
 ```
 
-### Linux：列出网络链路
+函数返回前，可以将 `fd` 传给 `Bind` 或 `Connect`。调用方负责关闭描述符。`Close` 只返回 `errno`。
+
+### 列出 Linux 网络接口
+
+`Links` 同时返回链路记录和 Go 的 `error` 值。先检查错误，再读取接口索引和名称。
 
 ```go
 links, err := zcall.Links()
 if err != nil {
-	return err
+	panic(err)
+}
+for _, link := range links {
+	fmt.Println(link.Index, link.Name)
 }
 ```
 
-## 类型/操作
+## 平台
 
-### 原始 syscall
+生产环境使用 Linux 6.18 或更高版本。Darwin 和 FreeBSD 用于开发。
 
-```go
-// 4 参数系统调用
-Syscall4(num, a1, a2, a3, a4 uintptr) (r1, errno uintptr)
+| 系统 | 架构 | 指令 |
+| --- | --- | --- |
+| Linux | amd64, loong64 | `SYSCALL` |
+| Linux | arm64 | `SVC #0` |
+| Linux | riscv64 | `ECALL` |
+| Darwin | amd64 | `SYSCALL` |
+| Darwin | arm64 | `SVC #0x80` |
+| FreeBSD（实验性） | amd64 | `SYSCALL` |
 
-// 6 参数系统调用
-Syscall6(num, a1, a2, a3, a4, a5, a6 uintptr) (r1, errno uintptr)
+`Syscall4` 和 `Syscall6` 通过目标平台的汇编入口分别传递最多 4 个和 6 个参数。`zcall` 自行定义系统调用号和常量，无需导入 `syscall` 或 `golang.org/x/sys`。
+
+在内核使用缓冲区及其引用的内存期间，调用方必须确保这些内存始终可达且地址不变。仅保留 `uintptr` 无法阻止 Go 回收对象。
+
+| 适用平台 | 函数 |
+| --- | --- |
+| 全部平台 | `Syscall4`、`Syscall6`、`Read`、`Write`、`Close`、`Readv`、`Writev`、`Preadv`、`Pwritev` |
+| 全部平台 | `Socket`、`Socketpair`、`Bind`、`Listen`、`Accept`、`Connect`、`Shutdown` |
+| 全部平台 | `Getsockname`、`Getpeername`、`Getsockopt`、`Setsockopt` |
+| 全部平台 | `Sendto`、`Recvfrom`、`Sendmsg`、`Recvmsg` |
+| 全部平台 | `Mmap`、`Munmap` |
+| Linux 和 FreeBSD | `Pipe2`、`Accept4`、`Sendmmsg`、`Recvmmsg` |
+| Linux | `Ioctl`、`Preadv2`、`Pwritev2`、`Splice`、`Tee`、`Vmsplice` |
+| Linux | `Eventfd2`、`Signalfd4`、`MemfdCreate`、`TimerfdCreate`、`TimerfdGettime`、`TimerfdSettime` |
+| Linux | `PidfdOpen`、`PidfdGetfd`、`PidfdSendSignal` |
+| Linux | `Links`、`LinkByName`、`LinkByIndex`、`IfNameToIndex` |
+| Linux | `IoUringSetup`、`IoUringEnter`、`IoUringRegister` |
+
+在 Darwin 上，`Preadv` 和 `Pwritev` 会对每个非空向量分别调用一次 `pread` 或 `pwrite`，遇到短读、短写或错误就停止。如果出错前已传输了数据，函数返回累计字节数，`errno` 为零。
+
+## 基准测试
+
+在 Linux 上，`BenchmarkZcallWrite` 每轮测量向非阻塞管道写入 64 字节并读回这些数据的耗时。
+
+```bash
+go test -timeout=120s -run '^$' -bench='^BenchmarkZcallWrite$' -benchmem .
 ```
-
-### 封装函数可用性
-
-#### Linux、Darwin 和 FreeBSD 可用
-
-| 类别 | 函数 |
-|------|------|
-| 基础 I/O | `Read`、`Write`、`Close` |
-| 向量 I/O | `Readv`、`Writev`、`Preadv`、`Pwritev` |
-| 套接字 | `Socket`、`Bind`、`Listen`、`Accept`、`Connect`、`Shutdown`、`Socketpair` |
-| 套接字选项 | `Setsockopt`、`Getsockopt`、`Getsockname`、`Getpeername` |
-| 套接字 I/O | `Sendto`、`Recvfrom`、`Sendmsg`、`Recvmsg` |
-| 内存 | `Mmap`、`Munmap` |
-
-#### Linux 和 FreeBSD 可用
-
-| 类别 | 函数 |
-|------|------|
-| 套接字 | `Accept4` |
-| 套接字 I/O | `Sendmmsg`、`Recvmmsg` |
-| 管道 | `Pipe2` |
-
-#### 仅 Linux 可用
-
-| 类别 | 函数 |
-|------|------|
-| 基础 I/O | `Ioctl` |
-| 向量 I/O | `Preadv2`、`Pwritev2` |
-| 网络 | `Links`、`LinkByName`、`LinkByIndex` |
-| 内存 | `MemfdCreate` |
-| 定时器 | `TimerfdCreate`、`TimerfdSettime`、`TimerfdGettime` |
-| 事件 | `Eventfd2`、`Signalfd4` |
-| 进程 | `PidfdOpen`、`PidfdGetfd`、`PidfdSendSignal` |
-| 零拷贝 | `Splice`、`Tee`、`Vmsplice` |
-| io_uring | `IoUringSetup`、`IoUringEnter`、`IoUringRegister` |
-
-## 架构
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                      用户应用程序                        │
-├─────────────────────────────────────────────────────────┤
-│                      zcall API                          │
-│  ┌─────────────┐  ┌─────────────┐  ┌─────────────────┐  │
-│  │  Syscall4   │  │  Syscall6   │  │    便捷 API     │  │
-│  └──────┬──────┘  └──────┬──────┘  └────────┬────────┘  │
-├─────────┴────────────────┴─────────────────┴────────────┤
-│                  internal/asm_*.s                       │
-│          原始汇编 (SYSCALL / SVC / ECALL)                │
-├─────────────────────────────────────────────────────────┤
-│                        操作系统                         │
-└─────────────────────────────────────────────────────────┘
-```
-
-## 平台支持
-
-| 架构 | 状态 | 指令 |
-|------|------|------|
-| linux/amd64  | ✅ 支持 | `SYSCALL` |
-| linux/arm64  | ✅ 支持 | `SVC #0` |
-| linux/riscv64 | ✅ 支持 | `ECALL` |
-| linux/loong64 | ✅ 支持 | `SYSCALL` |
-| darwin/amd64 | ✅ 支持 | `SYSCALL` |
-| darwin/arm64 | ✅ 支持 | `SVC #0x80` |
-| freebsd/amd64 | ⚠ 实验性，未经验证 | `SYSCALL` |
-
-在 Darwin 上，`Preadv` 和 `Pwritev` 会在调用方提供的 iovec 数组上执行 raw `pread`/`pwrite` 循环，因为 `zcall` 使用的 Darwin syscall 表公开 raw `pread`/`pwrite`，不公开 raw `preadv`/`pwritev` trap 编号。
 
 ## 许可证
 
-MIT — 见 [LICENSE](./LICENSE)。
+[MIT](LICENSE)
 
 ©2025 [Hayabusa Cloud Co., Ltd.](https://code.hybscloud.com)

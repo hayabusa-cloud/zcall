@@ -2,75 +2,40 @@
 // Use of this source code is governed by a MIT license
 // that can be found in the LICENSE file.
 
-// Package zcall provides raw syscall primitives for Linux, Darwin, and FreeBSD.
+// Package zcall provides raw system calls for Linux, Darwin, and FreeBSD.
 //
-// # Overview
+// [Syscall4] and [Syscall6] enter the kernel through platform-specific
+// assembly without Go's entersyscall and exitsyscall hooks. A blocking
+// call can hold up other goroutines. Use nonblocking descriptors when
+// possible and arrange readiness waits in the caller.
 //
-// zcall bypasses Go's runtime syscall machinery (entersyscall/exitsyscall)
-// by invoking the kernel directly via raw assembly. This changes how the
-// caller interacts with the Go runtime and is intended for code paths that
-// require direct syscall control, such as io_uring submission and completion.
+// # Results
 //
-// # Design Properties
+// Check errno before using a raw result. For [Read] and [Write], the
+// byte count is valid only when errno is zero. A successful transfer may
+// be short. On a byte stream, consume only the bytes read or retain the
+// unwritten suffix for the next write.
 //
-// Runtime Interaction: All syscalls are implemented in pure assembly without
-// Go runtime syscall hooks. The caller is responsible for cooperative
-// scheduling.
+// [Close] returns only errno. Convert a nonzero errno to [Errno] when
+// returning a Go error. Linux network link queries such as Links already
+// return an error.
 //
-// Dependencies: This package does not import "syscall" or
-// "golang.org/x/sys/unix". All syscall numbers and constants are
-// defined internally.
+// # Ownership
 //
-// Raw Semantics: Functions return (result, errno) directly from the kernel.
-// errno == 0 indicates success; errno != 0 is the raw kernel error number.
-// The caller must handle error translation using zcall.Errno(errno).
+// The caller owns the descriptors it acquires and must coordinate their
+// use and closure. Keep buffers and any referenced storage reachable and
+// at stable addresses for as long as the kernel uses them. A uintptr
+// alone does not keep Go memory live. For example, io_uring can use a
+// registered buffer after the registration call returns.
 //
-// # Supported Architectures
+// # Platforms
 //
-//   - linux/amd64: Uses SYSCALL instruction
-//   - linux/arm64: Uses SVC #0 instruction
-//   - linux/riscv64: Uses ECALL instruction
-//   - linux/loong64: Uses SYSCALL instruction
-//   - darwin/amd64: Uses SYSCALL instruction
-//   - darwin/arm64: Uses SVC #0x80 instruction
-//   - freebsd/amd64: Uses SYSCALL instruction
+//   - Linux: amd64, arm64, riscv64, loong64
+//   - Darwin: amd64, arm64
+//   - FreeBSD: amd64 (experimental)
 //
-// On Darwin, Preadv and Pwritev are implemented as raw pread/pwrite loops
-// across the caller-provided iovec array because the Darwin syscall table used
-// by zcall exposes raw pread/pwrite, not raw preadv/pwritev trap numbers.
-//
-// # Usage
-//
-// zcall is intended as a building block for I/O libraries that need direct
-// syscall control. Direct usage requires understanding of the target platform's
-// syscall semantics and careful attention to memory safety.
-//
-//	r1, errno := zcall.Syscall6(zcall.SYS_IO_URING_ENTER, fd, toSubmit, minComplete, flags, sigset, sigsetSize)
-//	if errno != 0 {
-//		// handle error
-//	}
-//
-// # Linux Convenience Wrappers
-//
-// On Linux, zcall provides higher-level wrappers for common subsystems:
-//   - Network link discovery: Links, LinkByName, LinkByIndex
-//   - Special file descriptors: Eventfd2, TimerfdCreate, MemfdCreate, PidfdOpen, Signalfd4
-//   - Zero-copy I/O: Splice, Tee, Vmsplice
-//   - io_uring: IoUringSetup, IoUringEnter, IoUringRegister
-//
-// # Safety
-//
-// This package uses unsafe operations for pointer-to-uintptr conversion.
-// Callers must ensure that:
-//   - Pointers passed to syscalls remain valid for the duration of the call
-//   - Memory referenced by pointers is not garbage collected during the call
-//   - Proper synchronization is used for concurrent access
-//
-// # Manual Cooperation
-//
-// Since zcall bypasses the Go scheduler's syscall hooks, long-running
-// syscalls may starve other goroutines. Callers should:
-//   - Use non-blocking syscalls where possible
-//   - Call spin.Yield() periodically in tight loops
-//   - Consider using GOMAXPROCS > 1 for concurrent workloads
+// The package defines its own syscall numbers and constants. Linux adds
+// io_uring, special file descriptors, splice operations, and network link
+// queries. On Darwin, [Preadv] and [Pwritev] issue separate pread or pwrite
+// calls for the nonempty vectors.
 package zcall

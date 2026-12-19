@@ -28,7 +28,8 @@ func Close(fd uintptr) (errno uintptr) {
 	return
 }
 
-// Read reads from a file descriptor into buf.
+// Read reads up to len(buf) bytes from fd. Use buf[:n] only when errno is zero.
+// If buf is empty, Read returns (0, 0) without a system call.
 func Read(fd uintptr, buf []byte) (n uintptr, errno uintptr) {
 	if len(buf) == 0 {
 		return 0, 0
@@ -36,7 +37,9 @@ func Read(fd uintptr, buf []byte) (n uintptr, errno uintptr) {
 	return Syscall4(SYS_READ, fd, uintptr(noescape(unsafe.Pointer(&buf[0]))), uintptr(len(buf)), 0)
 }
 
-// Write writes buf to a file descriptor.
+// Write writes up to len(buf) bytes to fd. When errno is zero, n is the
+// number of bytes written, which may be less than len(buf).
+// If buf is empty, Write returns (0, 0) without a system call.
 func Write(fd uintptr, buf []byte) (n uintptr, errno uintptr) {
 	if len(buf) == 0 {
 		return 0, 0
@@ -171,7 +174,8 @@ func Pwritev(fd uintptr, iov unsafe.Pointer, iovcnt uintptr, offset int64) (n ui
 	return Syscall4(SYS_PWRITEV, fd, uintptr(noescape(iov)), iovcnt, uintptr(offset))
 }
 
-// Pipe2 creates a pipe with flags.
+// Pipe2 creates a pipe with the given flags. On success the caller owns
+// the read end in fds[0] and the write end in fds[1] and must close both.
 func Pipe2(fds *[2]int32, flags uintptr) (errno uintptr) {
 	_, errno = Syscall4(SYS_PIPE2, uintptr(noescape(unsafe.Pointer(fds))), flags, 0, 0)
 	return
