@@ -28,7 +28,8 @@ func Close(fd uintptr) (errno uintptr) {
 	return
 }
 
-// Read reads from a file descriptor into buf.
+// Read reads up to len(buf) bytes from fd. Use buf[:n] only when errno is zero.
+// If buf is empty, Read returns (0, 0) without a system call.
 func Read(fd uintptr, buf []byte) (n uintptr, errno uintptr) {
 	if len(buf) == 0 {
 		return 0, 0
@@ -36,7 +37,9 @@ func Read(fd uintptr, buf []byte) (n uintptr, errno uintptr) {
 	return Syscall4(SYS_READ, fd, uintptr(noescape(unsafe.Pointer(&buf[0]))), uintptr(len(buf)), 0)
 }
 
-// Write writes buf to a file descriptor.
+// Write writes up to len(buf) bytes to fd. When errno is zero, n is the
+// number of bytes written, which may be less than len(buf).
+// If buf is empty, Write returns (0, 0) without a system call.
 func Write(fd uintptr, buf []byte) (n uintptr, errno uintptr) {
 	if len(buf) == 0 {
 		return 0, 0
@@ -146,7 +149,9 @@ func Writev(fd uintptr, iov unsafe.Pointer, iovcnt uintptr) (n uintptr, errno ui
 	return Syscall4(SYS_WRITEV, fd, uintptr(noescape(iov)), iovcnt, 0)
 }
 
-// Preadv reads into multiple buffers at a given offset.
+// Preadv reads into successive buffers starting at offset.
+// Darwin uses one pread per nonempty buffer until a short transfer or error.
+// If an error follows progress, Preadv returns the byte count and zero errno.
 func Preadv(fd uintptr, iov unsafe.Pointer, iovcnt uintptr, offset int64) (n uintptr, errno uintptr) {
 	if iovcnt == 0 {
 		return 0, 0
@@ -174,7 +179,9 @@ func Preadv(fd uintptr, iov unsafe.Pointer, iovcnt uintptr, offset int64) (n uin
 	return n, 0
 }
 
-// Pwritev writes from multiple buffers at a given offset.
+// Pwritev writes from successive buffers starting at offset.
+// Darwin uses one pwrite per nonempty buffer until a short transfer or error.
+// If an error follows progress, Pwritev returns the byte count and zero errno.
 func Pwritev(fd uintptr, iov unsafe.Pointer, iovcnt uintptr, offset int64) (n uintptr, errno uintptr) {
 	if iovcnt == 0 {
 		return 0, 0

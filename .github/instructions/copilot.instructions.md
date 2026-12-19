@@ -1,47 +1,16 @@
-# zcall — Copilot Instructions
+# Contributing to zcall
 
-## Return Convention
+For callers, see the [usage guide](../../AGENTS.md).
 
-All syscall wrappers return `(result, errno uintptr)`:
+## System calls
 
-| errno | Meaning |
-|-------|---------|
-| `0` | Success |
-| `!= 0` | Kernel error number |
+- Keep syscall numbers, flags and ABI layouts local to the target. Use the assembly entry points without Go’s syscall scheduling hooks.
+- Check the error path of both `RawSyscall4` and `RawSyscall6` against the target ABI. Linux encodes errors as negative results in the reserved range. Darwin and FreeBSD use the carry flag.
+- Preserve each wrapper’s signature. `Read` returns a count and `errno`, `Close` returns only `errno`, and Linux link queries return a Go `error`.
 
-Always check `errno != 0` before using result.
+## Pointers
 
-## Pointer Safety
+- Preserve `NOSPLIT` in the assembly stubs and the `//go:noescape` and `//go:nosplit` directives on `noescape`. They provide no guarantee about the lifetime of memory retained by the kernel.
+- `Mmap` uses `asPointer` for a kernel-provided address. Inspect the provenance of any new pointer conversion.
 
-- All buffer pointers use `noescape()` to prevent heap escape
-- Caller ensures pointer validity for entire syscall duration
-- `zcall` makes no copies — raw kernel interface
-
-## Assembly Conventions
-
-| Directive | Purpose |
-|-----------|---------|
-| `NOSPLIT` | No stack split checks (hot path) |
-| `//go:noescape` | Hide pointers from escape analysis |
-| `//go:nosplit` | No stack growth in Go stubs |
-
-## Platform Differences
-
-| Platform | Error Detection |
-|----------|-----------------|
-| Linux | Negative return = -errno (check vs -4095) |
-| Darwin | Carry flag set = error |
-| FreeBSD | Carry flag set = error |
-
-## Known Vet Warning
-
-`zcall.go:279` — `unsafe.Pointer(r1)` in `Mmap()` triggers vet warning. This is a **false positive**: mmap returns kernel-managed address outside Go heap.
-
-## Review Guidelines
-
-**Only report true mistakes.**
-
-Correct patterns (do NOT flag):
-- `noescape(unsafe.Pointer(&buf[0]))` — intentional escape prevention
-- `return unsafe.Pointer(r1), errno` in Mmap — kernel address conversion
-- Assembly using `NOSPLIT` flag — required for zero-overhead
+Run `go vet ./...` and `go test -timeout=120s ./...` on the target. Exercise the affected calls against the kernel.
